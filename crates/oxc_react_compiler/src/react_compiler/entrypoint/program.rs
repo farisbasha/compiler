@@ -2682,6 +2682,9 @@ struct OxcReplacement<'a> {
     codegen_fn: CodegenFunction<'a>,
     gating: Option<GatingConfig>,
     referenced_before_declaration: bool,
+    /// The original is a function declaration whose binding is assigned to
+    /// elsewhere (`Foo = memo(Foo)`), so a gated replacement must stay writable.
+    reassigned: bool,
 }
 
 /// The owned output of a [`compile`](crate::compile) that produced changes:
@@ -2857,13 +2860,14 @@ fn ox_replace_arrow<'a>(
     arrow.r#async = codegen.is_async;
 }
 
-/// Build `const <name> = <gating_expression>;`
+/// Build `const <name> = <gating_expression>;` (`let` for a reassigned binding)
 fn ox_build_gated_const_decl<'a>(
     ast: &AstBuilder<'a>,
     gating_expression: &Expression<'a>,
     name: &str,
     name_span: Span,
     declaration_span: Span,
+    kind: VariableDeclarationKind,
 ) -> Statement<'a> {
     let declarator = VariableDeclarator::new(
         declaration_span,
@@ -2873,13 +2877,7 @@ fn ox_build_gated_const_decl<'a>(
         false,
         ast,
     );
-    Statement::new_variable_declaration(
-        declaration_span,
-        VariableDeclarationKind::Const,
-        [declarator],
-        false,
-        ast,
-    )
+    Statement::new_variable_declaration(declaration_span, kind, [declarator], false, ast)
 }
 
 /// Target-span filter for pruning [`OxcVisitor`] traversals so statements and
@@ -2989,6 +2987,8 @@ enum OxcVisitMode<'a, 'b> {
     ReplaceWithGated {
         scope_id: ScopeId,
         gating_expression: &'b Expression<'a>,
+        /// The function declaration's binding is reassigned elsewhere.
+        reassigned: bool,
         /// Pending `export default Name;` to insert after a named export-default fn.
         export_default_name: Option<Ident<'a>>,
         done: bool,
@@ -3030,6 +3030,7 @@ impl<'a> OxcVisitor<'a, '_> {
         let OxcVisitMode::ReplaceWithGated {
             scope_id,
             gating_expression,
+            reassigned,
             export_default_name,
             done,
         } = &mut self.mode
@@ -3038,6 +3039,11 @@ impl<'a> OxcVisitor<'a, '_> {
         };
         let scope_id = *scope_id;
         let gating_expression = *gating_expression;
+        // Unlike the TS implementation, declare a reassigned function with `let`:
+        // `const Foo = ...` makes `Foo = memo(Foo)` throw "Assignment to constant
+        // variable" when the module loads.
+        let kind =
+            if *reassigned { VariableDeclarationKind::Let } else { VariableDeclarationKind::Const };
         // FunctionDeclaration → `const Foo = gating() ? ... : ...;`
         let replacement: Option<GatedStatementMatch<'a>> = match &*stmt {
             Statement::FunctionDeclaration(f) if f.scope_id.get() == Some(scope_id) => {
@@ -3055,7 +3061,7 @@ impl<'a> OxcVisitor<'a, '_> {
             let (name, name_span) =
                 name.map_or(("anonymous", SPAN), |(name, span)| (name.as_str(), span));
             let const_decl =
-                ox_build_gated_const_decl(ast, gating_expression, name, name_span, SPAN);
+                ox_build_gated_const_decl(ast, gating_expression, name, name_span, SPAN, kind);
             if let Some(export_span) = export_span {
                 let decl = match const_decl {
                     Statement::VariableDeclaration(d) => Declaration::VariableDeclaration(d),
@@ -3079,6 +3085,7 @@ impl<'a> OxcVisitor<'a, '_> {
                     name.as_str(),
                     name_span,
                     export_span,
+                    kind,
                 )
             } else {
                 Statement::new_export_default_declaration(
@@ -3305,15 +3312,35 @@ impl<'a> oxc_ast_visit::VisitMut<'a> for OxcVisitor<'a, '_> {
         }
 
         // Insert `export default Name;` right after the replaced declaration.
-        if let OxcVisitMode::ReplaceWithGated { export_default_name, .. } = &mut self.mode
+        if let OxcVisitMode::ReplaceWithGated { reassigned, export_default_name, .. } =
+            &mut self.mode
             && let Some(name) = export_default_name.take()
         {
-            let ident = Expression::new_identifier(SPAN, name, self.ast);
-            let export = Statement::new_export_default_declaration(
-                SPAN,
-                ExportDefaultDeclarationKind::from(ident),
-                self.ast,
-            );
+            let export = if *reassigned {
+                // Unlike the TS implementation, keep the default export a live
+                // binding (`export { Name as default }`) so it still follows
+                // reassignments, as `export default function Name` does.
+                let specifier = ExportSpecifier::new(
+                    SPAN,
+                    ModuleExportName::new_identifier_reference(SPAN, name, self.ast),
+                    ModuleExportName::new_identifier_name(SPAN, "default", self.ast),
+                    ImportOrExportKind::Value,
+                    self.ast,
+                );
+                Statement::new_export_named_declaration(
+                    SPAN,
+                    [specifier],
+                    ImportOrExportKind::Value,
+                    self.ast,
+                )
+            } else {
+                let ident = Expression::new_identifier(SPAN, name, self.ast);
+                Statement::new_export_default_declaration(
+                    SPAN,
+                    ExportDefaultDeclarationKind::from(ident),
+                    self.ast,
+                )
+            };
             // Find the const decl we just inserted (it has name `name`); insert after.
             let pos = stmts.iter().position(|s| {
                 matches!(s, Statement::VariableDeclaration(d)
@@ -3383,6 +3410,7 @@ fn ox_apply_gated_conditional<'a>(
         codegen_fn,
         gating,
         referenced_before_declaration,
+        reassigned,
     } = replacement;
     let gating_config = gating.unwrap();
     let gating_import = context.add_import_specifier(
@@ -3430,6 +3458,7 @@ fn ox_apply_gated_conditional<'a>(
         mode: OxcVisitMode::ReplaceWithGated {
             scope_id,
             gating_expression: &gating_expression,
+            reassigned,
             export_default_name: None,
             done: false,
         },
@@ -3543,7 +3572,14 @@ fn ox_apply_hoisted_gating<'a>(
     oxc_ast_visit::VisitMut::visit_program(&mut visitor, program);
     let decls = vec![
         Statement::FunctionDeclaration(compiled),
-        ox_build_gated_const_decl(ast, &ox_gating_call(ast, gate), condition.as_str(), SPAN, SPAN),
+        ox_build_gated_const_decl(
+            ast,
+            &ox_gating_call(ast, gate),
+            condition.as_str(),
+            SPAN,
+            SPAN,
+            VariableDeclarationKind::Const,
+        ),
         Statement::FunctionDeclaration(original),
     ];
     let mut visitor = OxcVisitor {
@@ -4116,6 +4152,11 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
             } else {
                 false
             };
+            let reassigned = gating.is_some()
+                && matches!(&cf.source.fn_node,
+                    FunctionNode::Function(function) if function.is_function_declaration()
+                    && function.id.as_ref().and_then(|id| id.symbol_id.get())
+                        .is_some_and(|symbol| semantic.scoping().symbol_is_mutated(symbol)));
             OxcReplacement {
                 fn_scope_id: cf.source.fn_scope_id,
                 fn_span: cf
@@ -4127,6 +4168,7 @@ fn compile_program_with_queue<'a, const EMIT: bool>(
                 codegen_fn: cf.codegen_fn,
                 gating,
                 referenced_before_declaration,
+                reassigned,
             }
         })
         .collect();
